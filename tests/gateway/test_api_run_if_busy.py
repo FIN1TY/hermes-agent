@@ -347,25 +347,17 @@ async def test_interrupt_when_head_already_completed_in_idle_gap_never_reports_i
 
     env = await _busy_session(tmp_path, monkeypatch)
     real_interrupt = api_server_run_busy._interrupt
-    hold_next_claim = asyncio.Event()
-    authority = env.adapter.gateway_runner.session_authority
-    real_schedule = authority._schedule
-    captured_ref = {}
-
-    def held_schedule(ref):
-        if hold_next_claim.is_set():
-            return None
-        return real_schedule(ref)
+    held = {}
 
     async def interrupt_after_head_completes(adapter, auth, ref, row, head, launch):
-        # Hold the next FIFO claim so the session sits idle at head's generation after head finishes.
-        captured_ref["ref"] = ref
-        hold_next_claim.set()
+        # Take the FIFO claim gate (as /compress does) so the live drain cannot claim this run once
+        # head settles: the session sits idle at head's generation, the gap under test.
+        held["gate"] = gate = auth.sessions[ref.session_id].claim_gate
+        await gate.acquire()
         env.release.set()
         await _status(env, env.head_id, {"completed"})
         return await real_interrupt(adapter, auth, ref, row, head, launch)
 
-    monkeypatch.setattr(authority, "_schedule", held_schedule)
     monkeypatch.setattr(api_server_run_busy, "_BUSY_ACTIONS", {
         **api_server_run_busy._BUSY_ACTIONS,
         "interrupt": interrupt_after_head_completes,
@@ -380,10 +372,50 @@ async def test_interrupt_when_head_already_completed_in_idle_gap_never_reports_i
         retry_status, retry = await _post(env, "interrupt", "replacement after natural finish",
                                           **{"Idempotency-Key": "idle-gap-interrupt-key"})
         assert (retry_status, retry["delivery"], retry["replayed"]) == (202, "queued", True)
-        # Release the drain and verify the replacement runs cleanly.
-        hold_next_claim.clear()
-        real_schedule(captured_ref["ref"])
+        # Open the gate and verify the replacement runs cleanly.
+        held.pop("gate").release()
         assert (await _status(env, run["run_id"], {"completed"}))["output"] == "ACK_replacement after natural finish"
     finally:
-        hold_next_claim.clear()
+        if "gate" in held:
+            held.pop("gate").release()
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_while_the_finished_head_is_still_settling_never_stops_it(tmp_path, monkeypatch):
+    """A head whose execution already returned, with only its settlement left, has nothing to stop:
+    an if_busy=interrupt landing then must not report 'interrupted', stop the agent, or mark the
+    head's answered run as stopping."""
+    from gateway import session_settlement_recovery
+    from gateway.platforms import api_server_run_busy
+
+    env = await _busy_session(tmp_path, monkeypatch)
+    real_interrupt = api_server_run_busy._interrupt
+    real_settle = session_settlement_recovery.settle_with_retry
+    returned, proceed = asyncio.Event(), asyncio.Event()
+
+    async def parked_settle(*args, **kwargs):
+        if not returned.is_set():
+            returned.set()  # head's execution returned; its answer is not written yet
+            await asyncio.wait_for(proceed.wait(), 10)
+        return await real_settle(*args, **kwargs)
+
+    async def interrupt_while_settling(adapter, auth, ref, row, head, launch):
+        env.release.set()
+        await asyncio.wait_for(returned.wait(), 10)
+        return await real_interrupt(adapter, auth, ref, row, head, launch)
+
+    monkeypatch.setattr(session_settlement_recovery, "settle_with_retry", parked_settle)
+    monkeypatch.setattr(api_server_run_busy, "_BUSY_ACTIONS", {
+        **api_server_run_busy._BUSY_ACTIONS, "interrupt": interrupt_while_settling})
+    try:
+        status, run = await _post(env, "interrupt", "replacement while settling")
+        assert (status, run["delivery"]) == (202, "queued")
+        assert env.agent._interrupt_requested is False
+        assert env.head_id not in env.adapter._stopping_run_ids
+        proceed.set()
+        assert (await _status(env, env.head_id, {"completed", "cancelled"}))["status"] == "completed"
+        assert (await _status(env, run["run_id"], {"completed"}))["output"] == "ACK_replacement while settling"
+    finally:
+        proceed.set()
         await env.close()
