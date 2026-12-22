@@ -1352,23 +1352,18 @@ class SessionAuthority:
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
-        live, agent, parent = self.sessions[ref.session_id], None, None
+        live, agent, finished = self.sessions[ref.session_id], None, False
         if handle.execution_state == 'running' and live.handed_off_generation == generation:
             raise AuthorityRefusal('runtime_draining')
         if handle.execution_state == 'running':
             # Latches are written under event_stream.lock BEFORE calling the agent so adoption consumes them.
             with live.event_stream.lock:
                 adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
-                from gateway.session_ingress import worker_returned
-                # Its worker already returned (post-turn work is left): the finished agent is not stopped,
-                # only the children it registered (background reviews, plugin forks), which can outlive it.
-                marked = worker_returned(self, ref.session_id, generation)
-                parent = agent if marked and adopted_generation == generation else None
-                if marked or adopted_generation != generation:
+                if adopted_generation != generation:
                     # Its execution returned and only the settlement is left: nothing to stop, and the route's
                     # agent may already be the NEXT turn's (own-agent runs install it before their claim).
-                    returned = marked or (live.event_stream.execution.get('execution_generation') == generation
-                                          and self.executing.get(ref.session_id) != generation)
+                    returned = (live.event_stream.execution.get('execution_generation') == generation
+                                and self.executing.get(ref.session_id) != generation)
                     agent = None if returned else self.agent(ref)
                     if not returned and not self._runs_own_agent(ref):
                         # Accepted for this exact claim before its turn adopted an agent: whatever agent
@@ -1376,14 +1371,20 @@ class SessionAuthority:
                         self.pending_stops[ref.session_id] = generation
                 if agent is not None:
                     self.delivered_stops[ref.session_id] = generation
+                    from gateway.session_ingress import worker_returned
+                    # Its worker returned (only delivery and post-turn work left): this changes ONE thing, the
+                    # finished agent is not hard-interrupted. The Stop it would have carried into a follow-up
+                    # under this claim waits for the agent that follow-up adopts instead (adopt_agent).
+                    finished = worker_returned(self, ref.session_id, generation)
+                    if finished:
+                        self.pending_stops[ref.session_id] = generation
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.
         from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
-            request_hard_interrupt(agent)
-        if parent is not None:
-            request_children_hard_interrupt(parent)
+            # A finished agent's children (background reviews, plugin forks) can outlive it: still stopped.
+            (request_children_hard_interrupt if finished else request_hard_interrupt)(agent)
         if on_stopped is not None:
             on_stopped()  # after Stop is latched/delivered, strictly before wait_for_hold_stop awaits
         if handle.execution_state == 'running':
@@ -1452,6 +1453,8 @@ class SessionAuthority:
         # The turn's executor thread runs this; the stream lock orders it against session.steer's latch.
         with live.event_stream.lock if live is not None else contextlib.nullcontext():
             self.adopted[session_id] = (generation, agent)
+            from gateway.session_ingress import clear_worker_returned
+            clear_worker_returned(self, session_id, generation)  # a follow-up's agent: work again under this claim
             clear = getattr(agent, 'clear_interrupt', None)
             if self.delivered_stops.pop(session_id, generation) != generation and clear is not None:
                 clear()

@@ -166,10 +166,12 @@ def _unregister(authority, session_id, generation, admission_id):
 
 def _receiving_agent(authority, session_id, generation):
     """The agent the running claim adopted, while that claim still executes. None before adoption (a
-    latched text would be dropped if construction then failed) and for a turn with no steer seam."""
+    latched text would be dropped if construction then failed), once its worker returned (a finished
+    agent never reads it: ``worker_returned``) and for a turn with no steer seam."""
+    from gateway.session_ingress import worker_returned
     adopted_generation, agent = authority.adopted.get(session_id, (None, None))
     if (adopted_generation != generation or authority.executing.get(session_id) != generation
-            or not callable(getattr(agent, 'steer', None))):
+            or worker_returned(authority, session_id, generation) or not callable(getattr(agent, 'steer', None))):
         return None
     return agent
 
