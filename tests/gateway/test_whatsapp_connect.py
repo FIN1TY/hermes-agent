@@ -485,6 +485,11 @@ class TestKillPortProcess:
 
         ``platforms("linux")``: asserts the POSIX ``os.kill``/SIGTERM path, which is
         genuinely selected here without patching ``_IS_WINDOWS``.
+
+        The post-SIGTERM liveness wait is stubbed (the bridge exited): left real,
+        it asks psutil about the fake PID 55555, and when a real process holds
+        that number on the host psutil probes it with ``os.kill(pid, 0)`` — the
+        same ``os`` module this test patches — recording an extra signal.
         """
         from plugins.platforms.whatsapp import adapter as wa
 
@@ -493,12 +498,15 @@ class TestKillPortProcess:
                    return_value=[55555]) as mock_listeners, \
              patch("plugins.platforms.whatsapp.adapter._pid_looks_like_node_bridge",
                    return_value=True), \
+             patch("plugins.platforms.whatsapp.adapter._pids_alive",
+                   return_value=[]) as mock_alive, \
              patch("plugins.platforms.whatsapp.adapter.os.kill",
                    side_effect=lambda pid, sig: kills.append((pid, sig))):
             wa._kill_port_process(3000)
 
         mock_listeners.assert_called_once_with(3000)
         assert kills == [(55555, signal.SIGTERM)]
+        assert mock_alive.call_args_list[0].args == ([55555],)  # waited on the signalled listener
 
     @pytest.mark.platforms("linux")
     def test_non_bridge_listener_is_never_killed(self):
